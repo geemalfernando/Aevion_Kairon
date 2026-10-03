@@ -1,0 +1,3362 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Kairon AWS: private RDS PostgreSQL identities/state, private S3 proof, ECS, SQS notifications and CloudFront HTTPS. Existing VPC required.",
+  "Parameters": {
+    "VpcId": {
+      "Type": "AWS::EC2::VPC::Id"
+    },
+    "PublicSubnets": {
+      "Type": "List<AWS::EC2::Subnet::Id>",
+      "Description": "At least two public subnets in different availability zones."
+    },
+    "PrivateSubnets": {
+      "Type": "List<AWS::EC2::Subnet::Id>",
+      "Description": "At least two private subnets with NAT egress to Supabase and AWS APIs."
+    },
+    "CertificateArn": {
+      "Type": "String",
+      "Description": "Issued regional ACM certificate for direct ALB HTTPS; unused with UseCloudFront=true.",
+      "Default": ""
+    },
+    "AppOrigin": {
+      "Type": "String",
+      "AllowedPattern": "^$|^https://[a-zA-Z0-9.-]+$",
+      "Description": "Exact HTTPS origin for direct ALB mode; omit with UseCloudFront=true (automatically assigned).",
+      "Default": ""
+    },
+    "ImageTag": {
+      "Type": "String",
+      "Default": "initial",
+      "AllowedPattern": "[a-zA-Z0-9_.-]+"
+    },
+    "DesiredCount": {
+      "Type": "Number",
+      "Default": 0,
+      "MinValue": 0,
+      "MaxValue": 4,
+      "Description": "Zero for infrastructure bootstrap; set to two after pushing an image."
+    },
+    "DeploymentEnv": {
+      "Type": "String",
+      "Default": "staging",
+      "AllowedValues": [
+        "staging",
+        "production"
+      ]
+    },
+    "RedisSecretArn": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Optional secret JSON with redisUrl; required for production. URL must use rediss://.",
+      "AllowedPattern": "^$|^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+$"
+    },
+    "NotificationSecretArn": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Secret JSON: encryptionKey, vapidPublicKey, vapidPrivateKey, vapidSubject. Required for enabled channels.",
+      "AllowedPattern": "^$|^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+$"
+    },
+    "WebPushEnabled": {
+      "Type": "String",
+      "Default": "false",
+      "AllowedValues": [
+        "true",
+        "false"
+      ]
+    },
+    "EmailEnabled": {
+      "Type": "String",
+      "Default": "false",
+      "AllowedValues": [
+        "true",
+        "false"
+      ]
+    },
+    "SmsEnabled": {
+      "Type": "String",
+      "Default": "false",
+      "AllowedValues": [
+        "true",
+        "false"
+      ]
+    },
+    "SesFromEmail": {
+      "Type": "String",
+      "Default": ""
+    },
+    "SesIdentityName": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Verified SES domain or email identity, in this AWS region."
+    },
+    "SmsSenderId": {
+      "Type": "String",
+      "Default": ""
+    },
+    "PublisherCount": {
+      "Type": "Number",
+      "Default": 0,
+      "MinValue": 0,
+      "MaxValue": 2
+    },
+    "WorkerCount": {
+      "Type": "Number",
+      "Default": 0,
+      "MinValue": 0,
+      "MaxValue": 4
+    },
+    "FcmEnabled": {
+      "Type": "String",
+      "Default": "false",
+      "AllowedValues": [
+        "true",
+        "false"
+      ]
+    },
+    "ProvisionRedis": {
+      "Type": "String",
+      "Default": "false",
+      "AllowedValues": [
+        "true",
+        "false"
+      ],
+      "Description": "Create a private two-node encrypted Redis. Adds ongoing ElastiCache charges."
+    },
+    "UseCloudFront": {
+      "Type": "String",
+      "Default": "false",
+      "AllowedValues": [
+        "true",
+        "false"
+      ],
+      "Description": "Use an AWS-assigned cloudfront.net HTTPS hostname and private VPC origin; no registered domain required."
+    },
+    "CloudFrontPrefixListId": {
+      "Type": "String",
+      "Default": "",
+      "AllowedPattern": "^$|^pl-[a-f0-9]+$",
+      "Description": "Regional com.amazonaws.global.cloudfront.origin-facing managed prefix list; deployment helper resolves automatically."
+    },
+    "RdsInstanceClass": {
+      "Type": "String",
+      "Default": "db.t4g.micro",
+      "AllowedValues": [
+        "db.t4g.micro",
+        "db.t4g.small",
+        "db.t4g.medium"
+      ]
+    },
+    "RdsMultiAZ": {
+      "Type": "String",
+      "Default": "true",
+      "AllowedValues": [
+        "true",
+        "false"
+      ]
+    },
+    "RdsEngineVersion": {
+      "Type": "String",
+      "Default": "17.6",
+      "Description": "Helper resolves the AWS default supported PostgreSQL version at bootstrap, then preserves it."
+    },
+    "RdsParameterFamily": {
+      "Type": "String",
+      "Default": "postgres17"
+    },
+    "InitialUsersSecretArn": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Optional separate secret JSON with users: a JSON string containing administrator-provisioned accounts. Migration task only."
+    },
+    "RdsBackupRetentionDays": {
+      "Type": "Number",
+      "Default": 7,
+      "MinValue": 1,
+      "MaxValue": 35,
+      "Description": "Automated RDS backup retention in days; free-plan accounts allow fewer than seven"
+    }
+  },
+  "Resources": {
+    "Repository": {
+      "Type": "AWS::ECR::Repository",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "ImageTagMutability": "IMMUTABLE",
+        "ImageScanningConfiguration": {
+          "ScanOnPush": true
+        },
+        "EncryptionConfiguration": {
+          "EncryptionType": "AES256"
+        }
+      }
+    },
+    "Logs": {
+      "Type": "AWS::Logs::LogGroup",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "RetentionInDays": 30
+      }
+    },
+    "Alerts": {
+      "Type": "AWS::SNS::Topic"
+    },
+    "NotificationDLQ": {
+      "Type": "AWS::SQS::Queue",
+      "Properties": {
+        "SqsManagedSseEnabled": true,
+        "MessageRetentionPeriod": 1209600
+      }
+    },
+    "NotificationQueue": {
+      "Type": "AWS::SQS::Queue",
+      "Properties": {
+        "SqsManagedSseEnabled": true,
+        "ReceiveMessageWaitTimeSeconds": 20,
+        "VisibilityTimeout": 120,
+        "MessageRetentionPeriod": 345600,
+        "RedrivePolicy": {
+          "deadLetterTargetArn": {
+            "Fn::GetAtt": [
+              "NotificationDLQ",
+              "Arn"
+            ]
+          },
+          "maxReceiveCount": 5
+        }
+      }
+    },
+    "QueuePolicy": {
+      "Type": "AWS::SQS::QueuePolicy",
+      "Properties": {
+        "Queues": [
+          {
+            "Ref": "NotificationQueue"
+          }
+        ],
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "sqs:*",
+              "Resource": {
+                "Fn::GetAtt": [
+                  "NotificationQueue",
+                  "Arn"
+                ]
+              },
+              "Condition": {
+                "Bool": {
+                  "aws:SecureTransport": "false"
+                }
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "sns.amazonaws.com"
+              },
+              "Action": "sqs:SendMessage",
+              "Resource": {
+                "Fn::GetAtt": [
+                  "NotificationQueue",
+                  "Arn"
+                ]
+              },
+              "Condition": {
+                "ArnEquals": {
+                  "aws:SourceArn": {
+                    "Ref": "SesFeedback"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "Cluster": {
+      "Type": "AWS::ECS::Cluster",
+      "Properties": {
+        "ClusterSettings": [
+          {
+            "Name": "containerInsights",
+            "Value": "enabled"
+          }
+        ]
+      }
+    },
+    "ExecutionRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "ecs-tasks.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "ManagedPolicyArns": [
+          {
+            "Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+          }
+        ],
+        "Policies": [
+          {
+            "PolicyName": "RuntimeSecretsOnly",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "secretsmanager:GetSecretValue",
+                  "Resource": [
+                    {
+                      "Fn::If": [
+                        "HasExternalRedis",
+                        {
+                          "Ref": "RedisSecretArn"
+                        },
+                        {
+                          "Ref": "AWS::NoValue"
+                        }
+                      ]
+                    },
+                    {
+                      "Fn::If": [
+                        "HasNotificationSecret",
+                        {
+                          "Ref": "NotificationSecretArn"
+                        },
+                        {
+                          "Ref": "AWS::NoValue"
+                        }
+                      ]
+                    },
+                    {
+                      "Fn::If": [
+                        "ProvisionedRedis",
+                        {
+                          "Ref": "RedisUrlSecret"
+                        },
+                        {
+                          "Ref": "AWS::NoValue"
+                        }
+                      ]
+                    },
+                    {
+                      "Ref": "RuntimeDatabaseSecret"
+                    },
+                    {
+                      "Ref": "AuthSigningSecret"
+                    },
+                    {
+                      "Ref": "MediaSigningSecret"
+                    },
+                    {
+                      "Ref": "ContactEncryptionSecret"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "TaskRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "ecs-tasks.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "PrivateProofOnly",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetObject",
+                    "s3:PutObject"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "${ProofBucket.Arn}/proof/*"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "LoadBalancerSecurityGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Properties": {
+        "GroupDescription": "Ingress from CloudFront only for private origin, or public HTTPS for custom domain",
+        "VpcId": {
+          "Ref": "VpcId"
+        },
+        "SecurityGroupIngress": [
+          {
+            "Fn::If": [
+              "UseCloudFront",
+              {
+                "IpProtocol": "tcp",
+                "FromPort": 80,
+                "ToPort": 80,
+                "SourcePrefixListId": {
+                  "Ref": "CloudFrontPrefixListId"
+                }
+              },
+              {
+                "IpProtocol": "tcp",
+                "FromPort": 443,
+                "ToPort": 443,
+                "CidrIp": "0.0.0.0/0"
+              }
+            ]
+          }
+        ],
+        "SecurityGroupEgress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 8080,
+            "ToPort": 8080,
+            "CidrIp": "10.0.0.0/8"
+          },
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 8080,
+            "ToPort": 8080,
+            "CidrIp": "172.16.0.0/12"
+          },
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 8080,
+            "ToPort": 8080,
+            "CidrIp": "192.168.0.0/16"
+          }
+        ]
+      }
+    },
+    "AppSecurityGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Properties": {
+        "GroupDescription": "API ingress only from the ALB; HTTPS egress for Supabase and AWS",
+        "VpcId": {
+          "Ref": "VpcId"
+        },
+        "SecurityGroupIngress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 8080,
+            "ToPort": 8080,
+            "SourceSecurityGroupId": {
+              "Ref": "LoadBalancerSecurityGroup"
+            }
+          }
+        ],
+        "SecurityGroupEgress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 443,
+            "ToPort": 443,
+            "CidrIp": "0.0.0.0/0"
+          },
+          {
+            "Fn::If": [
+              "HasRedis",
+              {
+                "IpProtocol": "tcp",
+                "FromPort": 6379,
+                "ToPort": 6379,
+                "CidrIp": "10.0.0.0/8"
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
+          },
+          {
+            "Fn::If": [
+              "HasRedis",
+              {
+                "IpProtocol": "tcp",
+                "FromPort": 6379,
+                "ToPort": 6379,
+                "CidrIp": "172.16.0.0/12"
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
+          },
+          {
+            "Fn::If": [
+              "HasRedis",
+              {
+                "IpProtocol": "tcp",
+                "FromPort": 6379,
+                "ToPort": 6379,
+                "CidrIp": "192.168.0.0/16"
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "LoadBalancer": {
+      "Type": "AWS::ElasticLoadBalancingV2::LoadBalancer",
+      "Properties": {
+        "Scheme": {
+          "Fn::If": [
+            "UseCloudFront",
+            "internal",
+            "internet-facing"
+          ]
+        },
+        "Type": "application",
+        "Subnets": {
+          "Fn::If": [
+            "UseCloudFront",
+            {
+              "Ref": "PrivateSubnets"
+            },
+            {
+              "Ref": "PublicSubnets"
+            }
+          ]
+        },
+        "SecurityGroups": [
+          {
+            "Ref": "LoadBalancerSecurityGroup"
+          }
+        ],
+        "LoadBalancerAttributes": [
+          {
+            "Key": "idle_timeout.timeout_seconds",
+            "Value": "60"
+          },
+          {
+            "Key": "routing.http.drop_invalid_header_fields.enabled",
+            "Value": "true"
+          }
+        ]
+      }
+    },
+    "TargetGroup": {
+      "Type": "AWS::ElasticLoadBalancingV2::TargetGroup",
+      "Properties": {
+        "VpcId": {
+          "Ref": "VpcId"
+        },
+        "TargetType": "ip",
+        "Protocol": "HTTP",
+        "Port": 8080,
+        "HealthCheckPath": "/api/health",
+        "HealthCheckIntervalSeconds": 30,
+        "Matcher": {
+          "HttpCode": "200"
+        },
+        "TargetGroupAttributes": [
+          {
+            "Key": "deregistration_delay.timeout_seconds",
+            "Value": "30"
+          }
+        ]
+      }
+    },
+    "Listener": {
+      "Type": "AWS::ElasticLoadBalancingV2::Listener",
+      "Properties": {
+        "LoadBalancerArn": {
+          "Ref": "LoadBalancer"
+        },
+        "Port": {
+          "Fn::If": [
+            "UseCloudFront",
+            80,
+            443
+          ]
+        },
+        "Protocol": {
+          "Fn::If": [
+            "UseCloudFront",
+            "HTTP",
+            "HTTPS"
+          ]
+        },
+        "SslPolicy": {
+          "Fn::If": [
+            "UseCloudFront",
+            {
+              "Ref": "AWS::NoValue"
+            },
+            "ELBSecurityPolicy-TLS13-1-2-2021-06"
+          ]
+        },
+        "Certificates": {
+          "Fn::If": [
+            "UseCloudFront",
+            {
+              "Ref": "AWS::NoValue"
+            },
+            [
+              {
+                "CertificateArn": {
+                  "Ref": "CertificateArn"
+                }
+              }
+            ]
+          ]
+        },
+        "DefaultActions": [
+          {
+            "Type": "forward",
+            "TargetGroupArn": {
+              "Ref": "TargetGroup"
+            }
+          }
+        ]
+      }
+    },
+    "WebACL": {
+      "Type": "AWS::WAFv2::WebACL",
+      "Properties": {
+        "Scope": "REGIONAL",
+        "DefaultAction": {
+          "Allow": {}
+        },
+        "VisibilityConfig": {
+          "CloudWatchMetricsEnabled": true,
+          "SampledRequestsEnabled": false,
+          "MetricName": {
+            "Fn::Sub": "${AWS::StackName}-waf"
+          }
+        },
+        "Rules": [
+          {
+            "Name": "CommonThreats",
+            "Priority": 0,
+            "OverrideAction": {
+              "None": {}
+            },
+            "Statement": {
+              "ManagedRuleGroupStatement": {
+                "VendorName": "AWS",
+                "Name": "AWSManagedRulesCommonRuleSet",
+                "RuleActionOverrides": [
+                  {
+                    "Name": "SizeRestrictions_BODY",
+                    "ActionToUse": {
+                      "Count": {}
+                    }
+                  }
+                ]
+              }
+            },
+            "VisibilityConfig": {
+              "CloudWatchMetricsEnabled": true,
+              "SampledRequestsEnabled": false,
+              "MetricName": "CommonThreats"
+            }
+          },
+          {
+            "Name": "LoginRate",
+            "Priority": 1,
+            "Action": {
+              "Block": {}
+            },
+            "Statement": {
+              "RateBasedStatement": {
+                "Limit": 100,
+                "AggregateKeyType": {
+                  "Fn::If": [
+                    "UseCloudFront",
+                    "FORWARDED_IP",
+                    "IP"
+                  ]
+                },
+                "ScopeDownStatement": {
+                  "ByteMatchStatement": {
+                    "FieldToMatch": {
+                      "UriPath": {}
+                    },
+                    "PositionalConstraint": "STARTS_WITH",
+                    "SearchString": "/api/auth/",
+                    "TextTransformations": [
+                      {
+                        "Priority": 0,
+                        "Type": "NONE"
+                      }
+                    ]
+                  }
+                },
+                "ForwardedIPConfig": {
+                  "Fn::If": [
+                    "UseCloudFront",
+                    {
+                      "HeaderName": "x-kairon-client-ip",
+                      "FallbackBehavior": "NO_MATCH"
+                    },
+                    {
+                      "Ref": "AWS::NoValue"
+                    }
+                  ]
+                }
+              }
+            },
+            "VisibilityConfig": {
+              "CloudWatchMetricsEnabled": true,
+              "SampledRequestsEnabled": false,
+              "MetricName": "LoginRate"
+            }
+          }
+        ]
+      }
+    },
+    "WafAssociation": {
+      "Type": "AWS::WAFv2::WebACLAssociation",
+      "Properties": {
+        "ResourceArn": {
+          "Ref": "LoadBalancer"
+        },
+        "WebACLArn": {
+          "Fn::GetAtt": [
+            "WebACL",
+            "Arn"
+          ]
+        }
+      }
+    },
+    "Task": {
+      "Type": "AWS::ECS::TaskDefinition",
+      "Properties": {
+        "RequiresCompatibilities": [
+          "FARGATE"
+        ],
+        "NetworkMode": "awsvpc",
+        "Cpu": "512",
+        "Memory": "1024",
+        "ExecutionRoleArn": {
+          "Fn::GetAtt": [
+            "ExecutionRole",
+            "Arn"
+          ]
+        },
+        "TaskRoleArn": {
+          "Fn::GetAtt": [
+            "TaskRole",
+            "Arn"
+          ]
+        },
+        "RuntimePlatform": {
+          "CpuArchitecture": "X86_64",
+          "OperatingSystemFamily": "LINUX"
+        },
+        "ContainerDefinitions": [
+          {
+            "Name": "app",
+            "Image": {
+              "Fn::Sub": "${Repository.RepositoryUri}:${ImageTag}"
+            },
+            "Essential": true,
+            "User": "1000",
+            "ReadonlyRootFilesystem": true,
+            "StopTimeout": 30,
+            "PortMappings": [
+              {
+                "ContainerPort": 8080
+              }
+            ],
+            "Environment": [
+              {
+                "Name": "DEPLOYMENT_ENV",
+                "Value": {
+                  "Ref": "DeploymentEnv"
+                }
+              },
+              {
+                "Name": "TRUST_PROXY_HOPS",
+                "Value": {
+                  "Fn::If": [
+                    "UseCloudFront",
+                    "2",
+                    "1"
+                  ]
+                }
+              },
+              {
+                "Name": "DEMO_MODE",
+                "Value": "false"
+              },
+              {
+                "Name": "SEED_DEMO_DAY",
+                "Value": "false"
+              },
+              {
+                "Name": "PORT",
+                "Value": "8080"
+              },
+              {
+                "Name": "WEB_ORIGIN",
+                "Value": {
+                  "Fn::If": [
+                    "UseCloudFront",
+                    {
+                      "Fn::Sub": "https://${CloudFrontDistribution.DomainName},https://localhost,capacitor://localhost"
+                    },
+                    {
+                      "Fn::Sub": "${AppOrigin},https://localhost,capacitor://localhost"
+                    }
+                  ]
+                }
+              },
+              {
+                "Name": "PUBLIC_API_URL",
+                "Value": {
+                  "Fn::If": [
+                    "UseCloudFront",
+                    {
+                      "Fn::Sub": "https://${CloudFrontDistribution.DomainName}"
+                    },
+                    {
+                      "Ref": "AppOrigin"
+                    }
+                  ]
+                }
+              },
+              {
+                "Name": "STREAM_MAX_MS",
+                "Value": "240000"
+              },
+              {
+                "Name": "TSX_DISABLE_CACHE",
+                "Value": "1"
+              },
+              {
+                "Name": "NOTIFICATION_QUEUE_URL",
+                "Value": {
+                  "Ref": "NotificationQueue"
+                }
+              },
+              {
+                "Name": "WEB_PUSH_ENABLED",
+                "Value": {
+                  "Ref": "WebPushEnabled"
+                }
+              },
+              {
+                "Name": "EMAIL_ENABLED",
+                "Value": {
+                  "Ref": "EmailEnabled"
+                }
+              },
+              {
+                "Name": "SMS_ENABLED",
+                "Value": {
+                  "Ref": "SmsEnabled"
+                }
+              },
+              {
+                "Name": "SES_FROM_EMAIL",
+                "Value": {
+                  "Ref": "SesFromEmail"
+                }
+              },
+              {
+                "Name": "SES_CONFIGURATION_SET",
+                "Value": {
+                  "Ref": "SesConfigurationSet"
+                }
+              },
+              {
+                "Name": "SES_FEEDBACK_TOPIC_ARN",
+                "Value": {
+                  "Ref": "SesFeedback"
+                }
+              },
+              {
+                "Name": "SMS_SENDER_ID",
+                "Value": {
+                  "Ref": "SmsSenderId"
+                }
+              },
+              {
+                "Name": "FCM_ENABLED",
+                "Value": {
+                  "Ref": "FcmEnabled"
+                }
+              },
+              {
+                "Name": "BACKEND",
+                "Value": "rds"
+              },
+              {
+                "Name": "PGHOST",
+                "Value": {
+                  "Fn::GetAtt": [
+                    "Database",
+                    "Endpoint.Address"
+                  ]
+                }
+              },
+              {
+                "Name": "PGDATABASE",
+                "Value": "kairon"
+              },
+              {
+                "Name": "PGUSER",
+                "Value": "kairon_runtime"
+              },
+              {
+                "Name": "MEDIA_BUCKET",
+                "Value": {
+                  "Ref": "ProofBucket"
+                }
+              },
+              {
+                "Name": "RDS_TLS",
+                "Value": "true"
+              },
+              {
+                "Name": "AWS_REGION",
+                "Value": {
+                  "Ref": "AWS::Region"
+                }
+              }
+            ],
+            "Secrets": [
+              {
+                "Fn::If": [
+                  "HasRedis",
+                  {
+                    "Name": "REDIS_URL",
+                    "ValueFrom": {
+                      "Fn::If": [
+                        "ProvisionedRedis",
+                        {
+                          "Fn::Sub": "${RedisUrlSecret}:redisUrl::"
+                        },
+                        {
+                          "Fn::Sub": "${RedisSecretArn}:redisUrl::"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
+              },
+              {
+                "Fn::If": [
+                  "PushEnabled",
+                  {
+                    "Name": "VAPID_PUBLIC_KEY",
+                    "ValueFrom": {
+                      "Fn::Sub": "${NotificationSecretArn}:vapidPublicKey::"
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
+              },
+              {
+                "Fn::If": [
+                  "PushEnabled",
+                  {
+                    "Name": "VAPID_PRIVATE_KEY",
+                    "ValueFrom": {
+                      "Fn::Sub": "${NotificationSecretArn}:vapidPrivateKey::"
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
+              },
+              {
+                "Fn::If": [
+                  "PushEnabled",
+                  {
+                    "Name": "VAPID_SUBJECT",
+                    "ValueFrom": {
+                      "Fn::Sub": "${NotificationSecretArn}:vapidSubject::"
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
+              },
+              {
+                "Fn::If": [
+                  "FcmEnabledCondition",
+                  {
+                    "Name": "FIREBASE_SERVICE_ACCOUNT",
+                    "ValueFrom": {
+                      "Fn::Sub": "${NotificationSecretArn}:firebaseServiceAccount::"
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
+              },
+              {
+                "Name": "PGPASSWORD",
+                "ValueFrom": {
+                  "Fn::Sub": "${RuntimeDatabaseSecret}:password::"
+                }
+              },
+              {
+                "Name": "AUTH_SECRET",
+                "ValueFrom": {
+                  "Fn::Sub": "${AuthSigningSecret}:key::"
+                }
+              },
+              {
+                "Name": "MEDIA_SIGNING_KEY",
+                "ValueFrom": {
+                  "Fn::Sub": "${MediaSigningSecret}:key::"
+                }
+              },
+              {
+                "Name": "NOTIFICATION_ENCRYPTION_KEY",
+                "ValueFrom": {
+                  "Fn::Sub": "${ContactEncryptionSecret}:key::"
+                }
+              }
+            ],
+            "HealthCheck": {
+              "Command": [
+                "CMD-SHELL",
+                "wget -qO- http://127.0.0.1:8080/api/health || exit 1"
+              ],
+              "Interval": 30,
+              "Timeout": 5,
+              "Retries": 3,
+              "StartPeriod": 30
+            },
+            "LogConfiguration": {
+              "LogDriver": "awslogs",
+              "Options": {
+                "awslogs-group": {
+                  "Ref": "Logs"
+                },
+                "awslogs-region": {
+                  "Ref": "AWS::Region"
+                },
+                "awslogs-stream-prefix": "app"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "Service": {
+      "Type": "AWS::ECS::Service",
+      "DependsOn": [
+        "Listener",
+        "WafAssociation"
+      ],
+      "Properties": {
+        "Cluster": {
+          "Ref": "Cluster"
+        },
+        "LaunchType": "FARGATE",
+        "PlatformVersion": "1.4.0",
+        "TaskDefinition": {
+          "Ref": "Task"
+        },
+        "DesiredCount": {
+          "Ref": "DesiredCount"
+        },
+        "HealthCheckGracePeriodSeconds": 60,
+        "DeploymentConfiguration": {
+          "MinimumHealthyPercent": 100,
+          "MaximumPercent": 200,
+          "DeploymentCircuitBreaker": {
+            "Enable": true,
+            "Rollback": true
+          }
+        },
+        "NetworkConfiguration": {
+          "AwsvpcConfiguration": {
+            "AssignPublicIp": "DISABLED",
+            "Subnets": {
+              "Ref": "PrivateSubnets"
+            },
+            "SecurityGroups": [
+              {
+                "Ref": "AppSecurityGroup"
+              }
+            ]
+          }
+        },
+        "LoadBalancers": [
+          {
+            "ContainerName": "app",
+            "ContainerPort": 8080,
+            "TargetGroupArn": {
+              "Ref": "TargetGroup"
+            }
+          }
+        ]
+      }
+    },
+    "ServerErrorAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "Namespace": "AWS/ApplicationELB",
+        "MetricName": "HTTPCode_Target_5XX_Count",
+        "Statistic": "Sum",
+        "Period": 60,
+        "EvaluationPeriods": 2,
+        "Threshold": 5,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "Dimensions": [
+          {
+            "Name": "LoadBalancer",
+            "Value": {
+              "Fn::GetAtt": [
+                "LoadBalancer",
+                "LoadBalancerFullName"
+              ]
+            }
+          }
+        ],
+        "AlarmActions": [
+          {
+            "Ref": "Alerts"
+          }
+        ]
+      }
+    },
+    "DeadLetterAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "Namespace": "AWS/SQS",
+        "MetricName": "ApproximateNumberOfMessagesVisible",
+        "Statistic": "Maximum",
+        "Period": 60,
+        "EvaluationPeriods": 1,
+        "Threshold": 1,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "Dimensions": [
+          {
+            "Name": "QueueName",
+            "Value": {
+              "Fn::GetAtt": [
+                "NotificationDLQ",
+                "QueueName"
+              ]
+            }
+          }
+        ],
+        "AlarmActions": [
+          {
+            "Ref": "Alerts"
+          }
+        ]
+      }
+    },
+    "SesFeedback": {
+      "Type": "AWS::SNS::Topic"
+    },
+    "SesFeedbackPolicy": {
+      "Type": "AWS::SNS::TopicPolicy",
+      "Properties": {
+        "Topics": [
+          {
+            "Ref": "SesFeedback"
+          }
+        ],
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "ses.amazonaws.com"
+              },
+              "Action": "sns:Publish",
+              "Resource": {
+                "Ref": "SesFeedback"
+              },
+              "Condition": {
+                "StringEquals": {
+                  "AWS:SourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                },
+                "ArnLike": {
+                  "AWS:SourceArn": {
+                    "Fn::Sub": "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/*"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "SesFeedbackSubscription": {
+      "Type": "AWS::SNS::Subscription",
+      "Properties": {
+        "TopicArn": {
+          "Ref": "SesFeedback"
+        },
+        "Protocol": "sqs",
+        "Endpoint": {
+          "Fn::GetAtt": [
+            "NotificationQueue",
+            "Arn"
+          ]
+        },
+        "RawMessageDelivery": false
+      }
+    },
+    "SesConfigurationSet": {
+      "Type": "AWS::SES::ConfigurationSet",
+      "Properties": {
+        "ReputationOptions": {
+          "ReputationMetricsEnabled": true
+        }
+      }
+    },
+    "SesFeedbackDestination": {
+      "Type": "AWS::SES::ConfigurationSetEventDestination",
+      "DependsOn": [
+        "SesFeedbackPolicy"
+      ],
+      "Properties": {
+        "ConfigurationSetName": {
+          "Ref": "SesConfigurationSet"
+        },
+        "EventDestination": {
+          "Enabled": true,
+          "MatchingEventTypes": [
+            "bounce",
+            "complaint"
+          ],
+          "SnsDestination": {
+            "TopicARN": {
+              "Ref": "SesFeedback"
+            }
+          }
+        }
+      }
+    },
+    "PublisherRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "ecs-tasks.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "PublishNotifications",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "sqs:SendMessage",
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "NotificationQueue",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "WorkerRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "ecs-tasks.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "DeliverNotifications",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "sqs:ReceiveMessage",
+                    "sqs:DeleteMessage",
+                    "sqs:ChangeMessageVisibility",
+                    "sqs:GetQueueAttributes"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "NotificationQueue",
+                      "Arn"
+                    ]
+                  }
+                },
+                {
+                  "Fn::If": [
+                    "EmailEnabledCondition",
+                    {
+                      "Effect": "Allow",
+                      "Action": "ses:SendEmail",
+                      "Resource": [
+                        {
+                          "Fn::Sub": "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/${SesIdentityName}"
+                        },
+                        {
+                          "Fn::Sub": "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/${SesConfigurationSet}"
+                        }
+                      ],
+                      "Condition": {
+                        "StringEquals": {
+                          "ses:FromAddress": {
+                            "Ref": "SesFromEmail"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "Ref": "AWS::NoValue"
+                    }
+                  ]
+                },
+                {
+                  "Fn::If": [
+                    "SmsEnabledCondition",
+                    {
+                      "Effect": "Allow",
+                      "Action": "sns:Publish",
+                      "Resource": "*"
+                    },
+                    {
+                      "Ref": "AWS::NoValue"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "PublisherTask": {
+      "Type": "AWS::ECS::TaskDefinition",
+      "Properties": {
+        "RequiresCompatibilities": [
+          "FARGATE"
+        ],
+        "NetworkMode": "awsvpc",
+        "Cpu": "256",
+        "Memory": "512",
+        "ExecutionRoleArn": {
+          "Fn::GetAtt": [
+            "ExecutionRole",
+            "Arn"
+          ]
+        },
+        "TaskRoleArn": {
+          "Fn::GetAtt": [
+            "PublisherRole",
+            "Arn"
+          ]
+        },
+        "RuntimePlatform": {
+          "CpuArchitecture": "X86_64",
+          "OperatingSystemFamily": "LINUX"
+        },
+        "ContainerDefinitions": [
+          {
+            "Name": "publisher",
+            "Image": {
+              "Fn::Sub": "${Repository.RepositoryUri}:${ImageTag}"
+            },
+            "Essential": true,
+            "User": "1000",
+            "ReadonlyRootFilesystem": true,
+            "StopTimeout": 120,
+            "Command": [
+              "node",
+              "--import",
+              "tsx",
+              "src/notifications/publisher.ts"
+            ],
+            "Environment": [
+              {
+                "Name": "DEPLOYMENT_ENV",
+                "Value": {
+                  "Ref": "DeploymentEnv"
+                }
+              },
+              {
+                "Name": "WEB_ORIGIN",
+                "Value": {
+                  "Fn::If": [
+                    "UseCloudFront",
+                    {
+                      "Fn::Sub": "https://${CloudFrontDistribution.DomainName},https://localhost,capacitor://localhost"
+                    },
+                    {
+                      "Fn::Sub": "${AppOrigin},https://localhost,capacitor://localhost"
+                    }
+                  ]
+                }
+              },
+              {
+                "Name": "PUBLIC_API_URL",
+                "Value": {
+                  "Fn::If": [
+                    "UseCloudFront",
+                    {
+                      "Fn::Sub": "https://${CloudFrontDistribution.DomainName}"
+                    },
+                    {
+                      "Ref": "AppOrigin"
+                    }
+                  ]
+                }
+              },
+              {
+                "Name": "TSX_DISABLE_CACHE",
+                "Value": "1"
+              },
+              {
+                "Name": "NOTIFICATION_QUEUE_URL",
+                "Value": {
+                  "Ref": "NotificationQueue"
+                }
+              },
+              {
+                "Name": "WEB_PUSH_ENABLED",
+                "Value": {
+                  "Ref": "WebPushEnabled"
+                }
+              },
+              {
+                "Name": "EMAIL_ENABLED",
+                "Value": {
+                  "Ref": "EmailEnabled"
+                }
+              },
+              {
+                "Name": "SMS_ENABLED",
+                "Value": {
+                  "Ref": "SmsEnabled"
+                }
+              },
+              {
+                "Name": "SES_FROM_EMAIL",
+                "Value": {
+                  "Ref": "SesFromEmail"
+                }
+              },
+              {
+                "Name": "SES_CONFIGURATION_SET",
+                "Value": {
+                  "Ref": "SesConfigurationSet"
+                }
+              },
+              {
+                "Name": "SES_FEEDBACK_TOPIC_ARN",
+                "Value": {
+                  "Ref": "SesFeedback"
+                }
+              },
+              {
+                "Name": "SMS_SENDER_ID",
+                "Value": {
+                  "Ref": "SmsSenderId"
+                }
+              },
+              {
+                "Name": "FCM_ENABLED",
+                "Value": {
+                  "Ref": "FcmEnabled"
+                }
+              },
+              {
+                "Name": "BACKEND",
+                "Value": "rds"
+              },
+              {
+                "Name": "PGHOST",
+                "Value": {
+                  "Fn::GetAtt": [
+                    "Database",
+                    "Endpoint.Address"
+                  ]
+                }
+              },
+              {
+                "Name": "PGDATABASE",
+                "Value": "kairon"
+              },
+              {
+                "Name": "PGUSER",
+                "Value": "kairon_runtime"
+              },
+              {
+                "Name": "MEDIA_BUCKET",
+                "Value": {
+                  "Ref": "ProofBucket"
+                }
+              },
+              {
+                "Name": "RDS_TLS",
+                "Value": "true"
+              },
+              {
+                "Name": "AWS_REGION",
+                "Value": {
+                  "Ref": "AWS::Region"
+                }
+              }
+            ],
+            "Secrets": [
+              {
+                "Fn::If": [
+                  "HasRedis",
+                  {
+                    "Name": "REDIS_URL",
+                    "ValueFrom": {
+                      "Fn::If": [
+                        "ProvisionedRedis",
+                        {
+                          "Fn::Sub": "${RedisUrlSecret}:redisUrl::"
+                        },
+                        {
+                          "Fn::Sub": "${RedisSecretArn}:redisUrl::"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
+              },
+              {
+                "Fn::If": [
+                  "PushEnabled",
+                  {
+                    "Name": "VAPID_PUBLIC_KEY",
+                    "ValueFrom": {
+                      "Fn::Sub": "${NotificationSecretArn}:vapidPublicKey::"
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
+              },
+              {
+                "Fn::If": [
+                  "PushEnabled",
+                  {
+                    "Name": "VAPID_PRIVATE_KEY",
+                    "ValueFrom": {
+                      "Fn::Sub": "${NotificationSecretArn}:vapidPrivateKey::"
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
+              },
+              {
+                "Fn::If": [
+                  "PushEnabled",
+                  {
+                    "Name": "VAPID_SUBJECT",
+                    "ValueFrom": {
+                      "Fn::Sub": "${NotificationSecretArn}:vapidSubject::"
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
+              },
+              {
+                "Fn::If": [
+                  "FcmEnabledCondition",
+                  {
+                    "Name": "FIREBASE_SERVICE_ACCOUNT",
+                    "ValueFrom": {
+                      "Fn::Sub": "${NotificationSecretArn}:firebaseServiceAccount::"
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
+              },
+              {
+                "Name": "PGPASSWORD",
+                "ValueFrom": {
+                  "Fn::Sub": "${RuntimeDatabaseSecret}:password::"
+                }
+              },
+              {
+                "Name": "AUTH_SECRET",
+                "ValueFrom": {
+                  "Fn::Sub": "${AuthSigningSecret}:key::"
+                }
+              },
+              {
+                "Name": "MEDIA_SIGNING_KEY",
+                "ValueFrom": {
+                  "Fn::Sub": "${MediaSigningSecret}:key::"
+                }
+              },
+              {
+                "Name": "NOTIFICATION_ENCRYPTION_KEY",
+                "ValueFrom": {
+                  "Fn::Sub": "${ContactEncryptionSecret}:key::"
+                }
+              }
+            ],
+            "LogConfiguration": {
+              "LogDriver": "awslogs",
+              "Options": {
+                "awslogs-group": {
+                  "Ref": "Logs"
+                },
+                "awslogs-region": {
+                  "Ref": "AWS::Region"
+                },
+                "awslogs-stream-prefix": "publisher"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "PublisherService": {
+      "Type": "AWS::ECS::Service",
+      "Properties": {
+        "Cluster": {
+          "Ref": "Cluster"
+        },
+        "LaunchType": "FARGATE",
+        "PlatformVersion": "1.4.0",
+        "TaskDefinition": {
+          "Ref": "PublisherTask"
+        },
+        "DesiredCount": {
+          "Ref": "PublisherCount"
+        },
+        "DeploymentConfiguration": {
+          "MinimumHealthyPercent": 100,
+          "MaximumPercent": 200,
+          "DeploymentCircuitBreaker": {
+            "Enable": true,
+            "Rollback": true
+          }
+        },
+        "NetworkConfiguration": {
+          "AwsvpcConfiguration": {
+            "AssignPublicIp": "DISABLED",
+            "Subnets": {
+              "Ref": "PrivateSubnets"
+            },
+            "SecurityGroups": [
+              {
+                "Ref": "AppSecurityGroup"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "WorkerTask": {
+      "Type": "AWS::ECS::TaskDefinition",
+      "Properties": {
+        "RequiresCompatibilities": [
+          "FARGATE"
+        ],
+        "NetworkMode": "awsvpc",
+        "Cpu": "256",
+        "Memory": "512",
+        "ExecutionRoleArn": {
+          "Fn::GetAtt": [
+            "ExecutionRole",
+            "Arn"
+          ]
+        },
+        "TaskRoleArn": {
+          "Fn::GetAtt": [
+            "WorkerRole",
+            "Arn"
+          ]
+        },
+        "RuntimePlatform": {
+          "CpuArchitecture": "X86_64",
+          "OperatingSystemFamily": "LINUX"
+        },
+        "ContainerDefinitions": [
+          {
+            "Name": "worker",
+            "Image": {
+              "Fn::Sub": "${Repository.RepositoryUri}:${ImageTag}"
+            },
+            "Essential": true,
+            "User": "1000",
+            "ReadonlyRootFilesystem": true,
+            "StopTimeout": 120,
+            "Command": [
+              "node",
+              "--import",
+              "tsx",
+              "src/notifications/worker.ts"
+            ],
+            "Environment": [
+              {
+                "Name": "DEPLOYMENT_ENV",
+                "Value": {
+                  "Ref": "DeploymentEnv"
+                }
+              },
+              {
+                "Name": "WEB_ORIGIN",
+                "Value": {
+                  "Fn::If": [
+                    "UseCloudFront",
+                    {
+                      "Fn::Sub": "https://${CloudFrontDistribution.DomainName},https://localhost,capacitor://localhost"
+                    },
+                    {
+                      "Fn::Sub": "${AppOrigin},https://localhost,capacitor://localhost"
+                    }
+                  ]
+                }
+              },
+              {
+                "Name": "PUBLIC_API_URL",
+                "Value": {
+                  "Fn::If": [
+                    "UseCloudFront",
+                    {
+                      "Fn::Sub": "https://${CloudFrontDistribution.DomainName}"
+                    },
+                    {
+                      "Ref": "AppOrigin"
+                    }
+                  ]
+                }
+              },
+              {
+                "Name": "TSX_DISABLE_CACHE",
+                "Value": "1"
+              },
+              {
+                "Name": "NOTIFICATION_QUEUE_URL",
+                "Value": {
+                  "Ref": "NotificationQueue"
+                }
+              },
+              {
+                "Name": "WEB_PUSH_ENABLED",
+                "Value": {
+                  "Ref": "WebPushEnabled"
+                }
+              },
+              {
+                "Name": "EMAIL_ENABLED",
+                "Value": {
+                  "Ref": "EmailEnabled"
+                }
+              },
+              {
+                "Name": "SMS_ENABLED",
+                "Value": {
+                  "Ref": "SmsEnabled"
+                }
+              },
+              {
+                "Name": "SES_FROM_EMAIL",
+                "Value": {
+                  "Ref": "SesFromEmail"
+                }
+              },
+              {
+                "Name": "SES_CONFIGURATION_SET",
+                "Value": {
+                  "Ref": "SesConfigurationSet"
+                }
+              },
+              {
+                "Name": "SES_FEEDBACK_TOPIC_ARN",
+                "Value": {
+                  "Ref": "SesFeedback"
+                }
+              },
+              {
+                "Name": "SMS_SENDER_ID",
+                "Value": {
+                  "Ref": "SmsSenderId"
+                }
+              },
+              {
+                "Name": "FCM_ENABLED",
+                "Value": {
+                  "Ref": "FcmEnabled"
+                }
+              },
+              {
+                "Name": "BACKEND",
+                "Value": "rds"
+              },
+              {
+                "Name": "PGHOST",
+                "Value": {
+                  "Fn::GetAtt": [
+                    "Database",
+                    "Endpoint.Address"
+                  ]
+                }
+              },
+              {
+                "Name": "PGDATABASE",
+                "Value": "kairon"
+              },
+              {
+                "Name": "PGUSER",
+                "Value": "kairon_runtime"
+              },
+              {
+                "Name": "MEDIA_BUCKET",
+                "Value": {
+                  "Ref": "ProofBucket"
+                }
+              },
+              {
+                "Name": "RDS_TLS",
+                "Value": "true"
+              },
+              {
+                "Name": "AWS_REGION",
+                "Value": {
+                  "Ref": "AWS::Region"
+                }
+              }
+            ],
+            "Secrets": [
+              {
+                "Fn::If": [
+                  "HasRedis",
+                  {
+                    "Name": "REDIS_URL",
+                    "ValueFrom": {
+                      "Fn::If": [
+                        "ProvisionedRedis",
+                        {
+                          "Fn::Sub": "${RedisUrlSecret}:redisUrl::"
+                        },
+                        {
+                          "Fn::Sub": "${RedisSecretArn}:redisUrl::"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
+              },
+              {
+                "Fn::If": [
+                  "PushEnabled",
+                  {
+                    "Name": "VAPID_PUBLIC_KEY",
+                    "ValueFrom": {
+                      "Fn::Sub": "${NotificationSecretArn}:vapidPublicKey::"
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
+              },
+              {
+                "Fn::If": [
+                  "PushEnabled",
+                  {
+                    "Name": "VAPID_PRIVATE_KEY",
+                    "ValueFrom": {
+                      "Fn::Sub": "${NotificationSecretArn}:vapidPrivateKey::"
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
+              },
+              {
+                "Fn::If": [
+                  "PushEnabled",
+                  {
+                    "Name": "VAPID_SUBJECT",
+                    "ValueFrom": {
+                      "Fn::Sub": "${NotificationSecretArn}:vapidSubject::"
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
+              },
+              {
+                "Fn::If": [
+                  "FcmEnabledCondition",
+                  {
+                    "Name": "FIREBASE_SERVICE_ACCOUNT",
+                    "ValueFrom": {
+                      "Fn::Sub": "${NotificationSecretArn}:firebaseServiceAccount::"
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
+              },
+              {
+                "Name": "PGPASSWORD",
+                "ValueFrom": {
+                  "Fn::Sub": "${RuntimeDatabaseSecret}:password::"
+                }
+              },
+              {
+                "Name": "AUTH_SECRET",
+                "ValueFrom": {
+                  "Fn::Sub": "${AuthSigningSecret}:key::"
+                }
+              },
+              {
+                "Name": "MEDIA_SIGNING_KEY",
+                "ValueFrom": {
+                  "Fn::Sub": "${MediaSigningSecret}:key::"
+                }
+              },
+              {
+                "Name": "NOTIFICATION_ENCRYPTION_KEY",
+                "ValueFrom": {
+                  "Fn::Sub": "${ContactEncryptionSecret}:key::"
+                }
+              }
+            ],
+            "LogConfiguration": {
+              "LogDriver": "awslogs",
+              "Options": {
+                "awslogs-group": {
+                  "Ref": "Logs"
+                },
+                "awslogs-region": {
+                  "Ref": "AWS::Region"
+                },
+                "awslogs-stream-prefix": "worker"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "WorkerService": {
+      "Type": "AWS::ECS::Service",
+      "Properties": {
+        "Cluster": {
+          "Ref": "Cluster"
+        },
+        "LaunchType": "FARGATE",
+        "PlatformVersion": "1.4.0",
+        "TaskDefinition": {
+          "Ref": "WorkerTask"
+        },
+        "DesiredCount": {
+          "Ref": "WorkerCount"
+        },
+        "DeploymentConfiguration": {
+          "MinimumHealthyPercent": 100,
+          "MaximumPercent": 200,
+          "DeploymentCircuitBreaker": {
+            "Enable": true,
+            "Rollback": true
+          }
+        },
+        "NetworkConfiguration": {
+          "AwsvpcConfiguration": {
+            "AssignPublicIp": "DISABLED",
+            "Subnets": {
+              "Ref": "PrivateSubnets"
+            },
+            "SecurityGroups": [
+              {
+                "Ref": "AppSecurityGroup"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "QueueAgeAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "Namespace": "AWS/SQS",
+        "MetricName": "ApproximateAgeOfOldestMessage",
+        "Statistic": "Maximum",
+        "Period": 60,
+        "EvaluationPeriods": 3,
+        "Threshold": 300,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "Dimensions": [
+          {
+            "Name": "QueueName",
+            "Value": {
+              "Fn::GetAtt": [
+                "NotificationQueue",
+                "QueueName"
+              ]
+            }
+          }
+        ],
+        "AlarmActions": [
+          {
+            "Ref": "Alerts"
+          }
+        ]
+      }
+    },
+    "CpuAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "Namespace": "AWS/ECS",
+        "MetricName": "CPUUtilization",
+        "Statistic": "Average",
+        "Period": 60,
+        "EvaluationPeriods": 3,
+        "Threshold": 80,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "Dimensions": [
+          {
+            "Name": "ClusterName",
+            "Value": {
+              "Ref": "Cluster"
+            }
+          },
+          {
+            "Name": "ServiceName",
+            "Value": {
+              "Fn::GetAtt": [
+                "Service",
+                "Name"
+              ]
+            }
+          }
+        ],
+        "AlarmActions": [
+          {
+            "Ref": "Alerts"
+          }
+        ]
+      }
+    },
+    "MemoryAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "Namespace": "AWS/ECS",
+        "MetricName": "MemoryUtilization",
+        "Statistic": "Average",
+        "Period": 60,
+        "EvaluationPeriods": 3,
+        "Threshold": 80,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "Dimensions": [
+          {
+            "Name": "ClusterName",
+            "Value": {
+              "Ref": "Cluster"
+            }
+          },
+          {
+            "Name": "ServiceName",
+            "Value": {
+              "Fn::GetAtt": [
+                "Service",
+                "Name"
+              ]
+            }
+          }
+        ],
+        "AlarmActions": [
+          {
+            "Ref": "Alerts"
+          }
+        ]
+      }
+    },
+    "UnhealthyAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Properties": {
+        "Namespace": "AWS/ApplicationELB",
+        "MetricName": "UnHealthyHostCount",
+        "Statistic": "Maximum",
+        "Period": 60,
+        "EvaluationPeriods": 2,
+        "Threshold": 1,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "notBreaching",
+        "Dimensions": [
+          {
+            "Name": "LoadBalancer",
+            "Value": {
+              "Fn::GetAtt": [
+                "LoadBalancer",
+                "LoadBalancerFullName"
+              ]
+            }
+          },
+          {
+            "Name": "TargetGroup",
+            "Value": {
+              "Fn::GetAtt": [
+                "TargetGroup",
+                "TargetGroupFullName"
+              ]
+            }
+          }
+        ],
+        "AlarmActions": [
+          {
+            "Ref": "Alerts"
+          }
+        ]
+      }
+    },
+    "RedisSubnetGroup": {
+      "Type": "AWS::ElastiCache::SubnetGroup",
+      "Condition": "ProvisionedRedis",
+      "Properties": {
+        "Description": "Private Kairon Redis subnets",
+        "SubnetIds": {
+          "Ref": "PrivateSubnets"
+        }
+      }
+    },
+    "RedisSecurityGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Condition": "ProvisionedRedis",
+      "Properties": {
+        "GroupDescription": "Redis TLS ingress from the Kairon application only",
+        "VpcId": {
+          "Ref": "VpcId"
+        },
+        "SecurityGroupIngress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 6379,
+            "ToPort": 6379,
+            "SourceSecurityGroupId": {
+              "Ref": "AppSecurityGroup"
+            }
+          }
+        ],
+        "SecurityGroupEgress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 6379,
+            "ToPort": 6379,
+            "CidrIp": "127.0.0.1/32"
+          }
+        ]
+      }
+    },
+    "RedisAuthSecret": {
+      "Type": "AWS::SecretsManager::Secret",
+      "Condition": "ProvisionedRedis",
+      "Properties": {
+        "GenerateSecretString": {
+          "SecretStringTemplate": "{}",
+          "GenerateStringKey": "authToken",
+          "PasswordLength": 64,
+          "ExcludePunctuation": true
+        }
+      }
+    },
+    "Redis": {
+      "Type": "AWS::ElastiCache::ReplicationGroup",
+      "Condition": "ProvisionedRedis",
+      "Properties": {
+        "ReplicationGroupDescription": "Kairon distributed rate limiting",
+        "Engine": "redis",
+        "EngineVersion": "7.1",
+        "CacheNodeType": "cache.t4g.small",
+        "NumCacheClusters": 2,
+        "AutomaticFailoverEnabled": true,
+        "MultiAZEnabled": true,
+        "AtRestEncryptionEnabled": true,
+        "TransitEncryptionEnabled": true,
+        "AuthToken": {
+          "Fn::Sub": "{{resolve:secretsmanager:${RedisAuthSecret}:SecretString:authToken}}"
+        },
+        "CacheSubnetGroupName": {
+          "Ref": "RedisSubnetGroup"
+        },
+        "SecurityGroupIds": [
+          {
+            "Ref": "RedisSecurityGroup"
+          }
+        ],
+        "SnapshotRetentionLimit": 7,
+        "TransitEncryptionMode": "required"
+      }
+    },
+    "RedisUrlSecret": {
+      "Type": "AWS::SecretsManager::Secret",
+      "Condition": "ProvisionedRedis",
+      "Properties": {
+        "SecretString": {
+          "Fn::Sub": "{\"redisUrl\":\"rediss://default:{{resolve:secretsmanager:${RedisAuthSecret}:SecretString:authToken}}@${Redis.PrimaryEndPoint.Address}:6379\"}"
+        }
+      }
+    },
+    "CloudFrontVpcOrigin": {
+      "Type": "AWS::CloudFront::VpcOrigin",
+      "Condition": "UseCloudFront",
+      "DependsOn": [
+        "Listener"
+      ],
+      "Properties": {
+        "VpcOriginEndpointConfig": {
+          "Arn": {
+            "Ref": "LoadBalancer"
+          },
+          "Name": {
+            "Fn::Sub": "${AWS::StackName}-origin"
+          },
+          "HTTPPort": 80,
+          "HTTPSPort": 443,
+          "OriginProtocolPolicy": "http-only"
+        }
+      }
+    },
+    "CloudFrontClientIp": {
+      "Type": "AWS::CloudFront::Function",
+      "Condition": "UseCloudFront",
+      "Properties": {
+        "Name": {
+          "Fn::Sub": "${AWS::StackName}-client-ip"
+        },
+        "AutoPublish": true,
+        "FunctionConfig": {
+          "Comment": "Overwrite the trusted WAF client address header",
+          "Runtime": "cloudfront-js-2.0"
+        },
+        "FunctionCode": "function handler(event) { var request = event.request; request.headers['x-kairon-client-ip'] = { value: event.viewer.ip }; return request; }"
+      }
+    },
+    "CloudFrontDistribution": {
+      "Type": "AWS::CloudFront::Distribution",
+      "Condition": "UseCloudFront",
+      "Properties": {
+        "DistributionConfig": {
+          "Enabled": true,
+          "Comment": {
+            "Fn::Sub": "${AWS::StackName} HTTPS staging/application address"
+          },
+          "HttpVersion": "http2",
+          "IPV6Enabled": true,
+          "PriceClass": "PriceClass_All",
+          "ViewerCertificate": {
+            "CloudFrontDefaultCertificate": true
+          },
+          "Origins": [
+            {
+              "Id": "private-app",
+              "DomainName": {
+                "Fn::GetAtt": [
+                  "LoadBalancer",
+                  "DNSName"
+                ]
+              },
+              "VpcOriginConfig": {
+                "VpcOriginId": {
+                  "Fn::GetAtt": [
+                    "CloudFrontVpcOrigin",
+                    "Id"
+                  ]
+                },
+                "OriginReadTimeout": 30,
+                "OriginKeepaliveTimeout": 5
+              },
+              "ConnectionAttempts": 1
+            }
+          ],
+          "DefaultCacheBehavior": {
+            "TargetOriginId": "private-app",
+            "ViewerProtocolPolicy": "https-only",
+            "AllowedMethods": [
+              "GET",
+              "HEAD",
+              "OPTIONS",
+              "PUT",
+              "PATCH",
+              "POST",
+              "DELETE"
+            ],
+            "CachedMethods": [
+              "GET",
+              "HEAD"
+            ],
+            "CachePolicyId": "4135ea2d-6df8-44a3-9df3-4b5a84be39ad",
+            "OriginRequestPolicyId": "b689b0a8-53d0-40ab-baf2-68738e2966ac",
+            "Compress": false,
+            "FunctionAssociations": [
+              {
+                "EventType": "viewer-request",
+                "FunctionARN": {
+                  "Fn::GetAtt": [
+                    "CloudFrontClientIp",
+                    "FunctionARN"
+                  ]
+                }
+              }
+            ]
+          },
+          "CustomErrorResponses": [
+            {
+              "ErrorCode": 400,
+              "ErrorCachingMinTTL": 0
+            },
+            {
+              "ErrorCode": 403,
+              "ErrorCachingMinTTL": 0
+            },
+            {
+              "ErrorCode": 404,
+              "ErrorCachingMinTTL": 0
+            },
+            {
+              "ErrorCode": 405,
+              "ErrorCachingMinTTL": 0
+            },
+            {
+              "ErrorCode": 414,
+              "ErrorCachingMinTTL": 0
+            },
+            {
+              "ErrorCode": 416,
+              "ErrorCachingMinTTL": 0
+            },
+            {
+              "ErrorCode": 500,
+              "ErrorCachingMinTTL": 0
+            },
+            {
+              "ErrorCode": 501,
+              "ErrorCachingMinTTL": 0
+            },
+            {
+              "ErrorCode": 502,
+              "ErrorCachingMinTTL": 0
+            },
+            {
+              "ErrorCode": 503,
+              "ErrorCachingMinTTL": 0
+            },
+            {
+              "ErrorCode": 504,
+              "ErrorCachingMinTTL": 0
+            }
+          ]
+        }
+      }
+    },
+    "RuntimeDatabaseSecret": {
+      "Type": "AWS::SecretsManager::Secret",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "GenerateSecretString": {
+          "SecretStringTemplate": "{}",
+          "GenerateStringKey": "password",
+          "PasswordLength": 64,
+          "ExcludePunctuation": true
+        }
+      }
+    },
+    "AuthSigningSecret": {
+      "Type": "AWS::SecretsManager::Secret",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "GenerateSecretString": {
+          "SecretStringTemplate": "{}",
+          "GenerateStringKey": "key",
+          "PasswordLength": 64,
+          "ExcludePunctuation": true
+        }
+      }
+    },
+    "MediaSigningSecret": {
+      "Type": "AWS::SecretsManager::Secret",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "GenerateSecretString": {
+          "SecretStringTemplate": "{}",
+          "GenerateStringKey": "key",
+          "PasswordLength": 64,
+          "ExcludePunctuation": true
+        }
+      }
+    },
+    "ContactEncryptionSecret": {
+      "Type": "AWS::SecretsManager::Secret",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "GenerateSecretString": {
+          "SecretStringTemplate": "{}",
+          "GenerateStringKey": "key",
+          "PasswordLength": 64,
+          "ExcludePunctuation": true,
+          "ExcludeCharacters": "ghijklmnopqrstuvwxyz",
+          "ExcludeUppercase": true
+        }
+      }
+    },
+    "DatabaseSubnetGroup": {
+      "Type": "AWS::RDS::DBSubnetGroup",
+      "Properties": {
+        "DBSubnetGroupDescription": "Private Kairon PostgreSQL subnets",
+        "SubnetIds": {
+          "Ref": "PrivateSubnets"
+        }
+      }
+    },
+    "DatabaseSecurityGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Properties": {
+        "GroupDescription": "RDS TLS access from ECS only",
+        "VpcId": {
+          "Ref": "VpcId"
+        },
+        "SecurityGroupIngress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 5432,
+            "ToPort": 5432,
+            "SourceSecurityGroupId": {
+              "Ref": "AppSecurityGroup"
+            }
+          }
+        ],
+        "SecurityGroupEgress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 5432,
+            "ToPort": 5432,
+            "CidrIp": "127.0.0.1/32"
+          }
+        ]
+      }
+    },
+    "AppDatabaseEgress": {
+      "Type": "AWS::EC2::SecurityGroupEgress",
+      "Properties": {
+        "GroupId": {
+          "Ref": "AppSecurityGroup"
+        },
+        "IpProtocol": "tcp",
+        "FromPort": 5432,
+        "ToPort": 5432,
+        "DestinationSecurityGroupId": {
+          "Ref": "DatabaseSecurityGroup"
+        }
+      }
+    },
+    "DatabaseParameters": {
+      "Type": "AWS::RDS::DBParameterGroup",
+      "Properties": {
+        "Description": "Enforce verified TLS for PostgreSQL connections",
+        "Family": {
+          "Ref": "RdsParameterFamily"
+        },
+        "Parameters": {
+          "rds.force_ssl": "1"
+        }
+      }
+    },
+    "Database": {
+      "Type": "AWS::RDS::DBInstance",
+      "DeletionPolicy": "Snapshot",
+      "UpdateReplacePolicy": "Snapshot",
+      "Properties": {
+        "Engine": "postgres",
+        "EngineVersion": {
+          "Ref": "RdsEngineVersion"
+        },
+        "DBName": "kairon",
+        "MasterUsername": "kairon_admin",
+        "ManageMasterUserPassword": true,
+        "DBInstanceClass": {
+          "Ref": "RdsInstanceClass"
+        },
+        "AllocatedStorage": "20",
+        "MaxAllocatedStorage": 100,
+        "StorageType": "gp3",
+        "StorageEncrypted": true,
+        "MultiAZ": {
+          "Fn::If": [
+            "RdsMultiAZ",
+            true,
+            false
+          ]
+        },
+        "PubliclyAccessible": false,
+        "DBSubnetGroupName": {
+          "Ref": "DatabaseSubnetGroup"
+        },
+        "VPCSecurityGroups": [
+          {
+            "Ref": "DatabaseSecurityGroup"
+          }
+        ],
+        "DBParameterGroupName": {
+          "Ref": "DatabaseParameters"
+        },
+        "BackupRetentionPeriod": {
+          "Ref": "RdsBackupRetentionDays"
+        },
+        "CopyTagsToSnapshot": true,
+        "DeletionProtection": true,
+        "AutoMinorVersionUpgrade": true
+      }
+    },
+    "ProofBucket": {
+      "Type": "AWS::S3::Bucket",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "BucketEncryption": {
+          "ServerSideEncryptionConfiguration": [
+            {
+              "ServerSideEncryptionByDefault": {
+                "SSEAlgorithm": "AES256"
+              }
+            }
+          ]
+        },
+        "PublicAccessBlockConfiguration": {
+          "BlockPublicAcls": true,
+          "IgnorePublicAcls": true,
+          "BlockPublicPolicy": true,
+          "RestrictPublicBuckets": true
+        },
+        "OwnershipControls": {
+          "Rules": [
+            {
+              "ObjectOwnership": "BucketOwnerEnforced"
+            }
+          ]
+        },
+        "VersioningConfiguration": {
+          "Status": "Enabled"
+        },
+        "LifecycleConfiguration": {
+          "Rules": [
+            {
+              "Id": "AbortIncompleteUploads",
+              "Status": "Enabled",
+              "AbortIncompleteMultipartUpload": {
+                "DaysAfterInitiation": 1
+              }
+            }
+          ]
+        }
+      }
+    },
+    "ProofBucketPolicy": {
+      "Type": "AWS::S3::BucketPolicy",
+      "Properties": {
+        "Bucket": {
+          "Ref": "ProofBucket"
+        },
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:*",
+              "Resource": [
+                {
+                  "Fn::GetAtt": [
+                    "ProofBucket",
+                    "Arn"
+                  ]
+                },
+                {
+                  "Fn::Sub": "${ProofBucket.Arn}/*"
+                }
+              ],
+              "Condition": {
+                "Bool": {
+                  "aws:SecureTransport": "false"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "MigrationExecutionRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "ecs-tasks.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "ManagedPolicyArns": [
+          {
+            "Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+          }
+        ],
+        "Policies": [
+          {
+            "PolicyName": "MigrationSecretsOnly",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "secretsmanager:GetSecretValue",
+                  "Resource": [
+                    {
+                      "Fn::GetAtt": [
+                        "Database",
+                        "MasterUserSecret.SecretArn"
+                      ]
+                    },
+                    {
+                      "Ref": "RuntimeDatabaseSecret"
+                    },
+                    {
+                      "Ref": "ContactEncryptionSecret"
+                    },
+                    {
+                      "Fn::If": [
+                        "HasInitialUsers",
+                        {
+                          "Ref": "InitialUsersSecretArn"
+                        },
+                        {
+                          "Ref": "AWS::NoValue"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "MigrationTaskRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "ecs-tasks.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "MigrationImportOnly",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "s3:GetObject",
+                  "Resource": {
+                    "Fn::Sub": "${ProofBucket.Arn}/migration/*"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "MigrationTask": {
+      "Type": "AWS::ECS::TaskDefinition",
+      "Properties": {
+        "RequiresCompatibilities": [
+          "FARGATE"
+        ],
+        "NetworkMode": "awsvpc",
+        "Cpu": "512",
+        "Memory": "1024",
+        "ExecutionRoleArn": {
+          "Fn::GetAtt": [
+            "MigrationExecutionRole",
+            "Arn"
+          ]
+        },
+        "TaskRoleArn": {
+          "Fn::GetAtt": [
+            "MigrationTaskRole",
+            "Arn"
+          ]
+        },
+        "RuntimePlatform": {
+          "CpuArchitecture": "X86_64",
+          "OperatingSystemFamily": "LINUX"
+        },
+        "ContainerDefinitions": [
+          {
+            "Name": "migration",
+            "Image": {
+              "Fn::Sub": "${Repository.RepositoryUri}:${ImageTag}"
+            },
+            "Essential": true,
+            "User": "1000",
+            "ReadonlyRootFilesystem": true,
+            "StopTimeout": 30,
+            "Environment": [
+              {
+                "Name": "BACKEND",
+                "Value": "rds"
+              },
+              {
+                "Name": "PGHOST",
+                "Value": {
+                  "Fn::GetAtt": [
+                    "Database",
+                    "Endpoint.Address"
+                  ]
+                }
+              },
+              {
+                "Name": "PGDATABASE",
+                "Value": "kairon"
+              },
+              {
+                "Name": "PGUSER",
+                "Value": "kairon_admin"
+              },
+              {
+                "Name": "MEDIA_BUCKET",
+                "Value": {
+                  "Ref": "ProofBucket"
+                }
+              },
+              {
+                "Name": "RDS_TLS",
+                "Value": "true"
+              },
+              {
+                "Name": "TSX_DISABLE_CACHE",
+                "Value": "1"
+              },
+              {
+                "Name": "AWS_REGION",
+                "Value": {
+                  "Ref": "AWS::Region"
+                }
+              }
+            ],
+            "Secrets": [
+              {
+                "Name": "PGPASSWORD",
+                "ValueFrom": {
+                  "Fn::Sub": [
+                    "${Master}:password::",
+                    {
+                      "Master": {
+                        "Fn::GetAtt": [
+                          "Database",
+                          "MasterUserSecret.SecretArn"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "Name": "RDS_RUNTIME_PASSWORD",
+                "ValueFrom": {
+                  "Fn::Sub": "${RuntimeDatabaseSecret}:password::"
+                }
+              },
+              {
+                "Name": "NOTIFICATION_ENCRYPTION_KEY",
+                "ValueFrom": {
+                  "Fn::Sub": "${ContactEncryptionSecret}:key::"
+                }
+              },
+              {
+                "Fn::If": [
+                  "HasInitialUsers",
+                  {
+                    "Name": "RDS_INITIAL_USERS",
+                    "ValueFrom": {
+                      "Fn::Sub": "${InitialUsersSecretArn}:users::"
+                    }
+                  },
+                  {
+                    "Ref": "AWS::NoValue"
+                  }
+                ]
+              }
+            ],
+            "LogConfiguration": {
+              "LogDriver": "awslogs",
+              "Options": {
+                "awslogs-group": {
+                  "Ref": "Logs"
+                },
+                "awslogs-region": {
+                  "Ref": "AWS::Region"
+                },
+                "awslogs-stream-prefix": "migration"
+              }
+            },
+            "Command": [
+              "node",
+              "--import",
+              "tsx",
+              "scripts/migrate-rds.ts"
+            ]
+          }
+        ]
+      }
+    },
+    "DeadLetterQueuePolicy": {
+      "Type": "AWS::SQS::QueuePolicy",
+      "Properties": {
+        "Queues": [
+          {
+            "Ref": "NotificationDLQ"
+          }
+        ],
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "sqs:*",
+              "Resource": {
+                "Fn::GetAtt": [
+                  "NotificationDLQ",
+                  "Arn"
+                ]
+              },
+              "Condition": {
+                "Bool": {
+                  "aws:SecureTransport": "false"
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "Outputs": {
+    "RepositoryUri": {
+      "Value": {
+        "Fn::GetAtt": [
+          "Repository",
+          "RepositoryUri"
+        ]
+      }
+    },
+    "LoadBalancerDns": {
+      "Value": {
+        "Fn::GetAtt": [
+          "LoadBalancer",
+          "DNSName"
+        ]
+      }
+    },
+    "LoadBalancerHostedZoneId": {
+      "Value": {
+        "Fn::GetAtt": [
+          "LoadBalancer",
+          "CanonicalHostedZoneID"
+        ]
+      }
+    },
+    "ClusterName": {
+      "Value": {
+        "Ref": "Cluster"
+      }
+    },
+    "ServiceName": {
+      "Value": {
+        "Fn::GetAtt": [
+          "Service",
+          "Name"
+        ]
+      }
+    },
+    "AlertTopicArn": {
+      "Value": {
+        "Ref": "Alerts"
+      }
+    },
+    "NotificationQueueUrl": {
+      "Value": {
+        "Ref": "NotificationQueue"
+      }
+    },
+    "NotificationDLQUrl": {
+      "Value": {
+        "Ref": "NotificationDLQ"
+      }
+    },
+    "AppSecurityGroupId": {
+      "Value": {
+        "Ref": "AppSecurityGroup"
+      }
+    },
+    "SesConfigurationSetName": {
+      "Value": {
+        "Ref": "SesConfigurationSet"
+      }
+    },
+    "SesFeedbackTopicArn": {
+      "Value": {
+        "Ref": "SesFeedback"
+      }
+    },
+    "PublisherServiceName": {
+      "Value": {
+        "Fn::GetAtt": [
+          "PublisherService",
+          "Name"
+        ]
+      }
+    },
+    "WorkerServiceName": {
+      "Value": {
+        "Fn::GetAtt": [
+          "WorkerService",
+          "Name"
+        ]
+      }
+    },
+    "RedisUrlSecretArn": {
+      "Condition": "ProvisionedRedis",
+      "Value": {
+        "Ref": "RedisUrlSecret"
+      }
+    },
+    "ApplicationUrl": {
+      "Value": {
+        "Fn::If": [
+          "UseCloudFront",
+          {
+            "Fn::Sub": "https://${CloudFrontDistribution.DomainName}"
+          },
+          {
+            "Ref": "AppOrigin"
+          }
+        ]
+      }
+    },
+    "CloudFrontDistributionId": {
+      "Condition": "UseCloudFront",
+      "Value": {
+        "Ref": "CloudFrontDistribution"
+      }
+    },
+    "DatabaseEndpoint": {
+      "Value": {
+        "Fn::GetAtt": [
+          "Database",
+          "Endpoint.Address"
+        ]
+      }
+    },
+    "DatabaseMasterSecretArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "Database",
+          "MasterUserSecret.SecretArn"
+        ]
+      }
+    },
+    "MigrationTaskDefinition": {
+      "Value": {
+        "Ref": "MigrationTask"
+      }
+    },
+    "ProofBucketName": {
+      "Value": {
+        "Ref": "ProofBucket"
+      }
+    },
+    "AuthSigningSecretArn": {
+      "Value": {
+        "Ref": "AuthSigningSecret"
+      }
+    },
+    "ContactEncryptionSecretArn": {
+      "Value": {
+        "Ref": "ContactEncryptionSecret"
+      }
+    },
+    "LogGroupName": {
+      "Value": {
+        "Ref": "Logs"
+      }
+    }
+  },
+  "Conditions": {
+    "HasRedis": {
+      "Fn::Or": [
+        {
+          "Condition": "HasExternalRedis"
+        },
+        {
+          "Condition": "ProvisionedRedis"
+        }
+      ]
+    },
+    "HasNotificationSecret": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "NotificationSecretArn"
+            },
+            ""
+          ]
+        }
+      ]
+    },
+    "PushEnabled": {
+      "Fn::Equals": [
+        {
+          "Ref": "WebPushEnabled"
+        },
+        "true"
+      ]
+    },
+    "EmailEnabledCondition": {
+      "Fn::Equals": [
+        {
+          "Ref": "EmailEnabled"
+        },
+        "true"
+      ]
+    },
+    "SmsEnabledCondition": {
+      "Fn::Equals": [
+        {
+          "Ref": "SmsEnabled"
+        },
+        "true"
+      ]
+    },
+    "FcmEnabledCondition": {
+      "Fn::Equals": [
+        {
+          "Ref": "FcmEnabled"
+        },
+        "true"
+      ]
+    },
+    "ProvisionedRedis": {
+      "Fn::Equals": [
+        {
+          "Ref": "ProvisionRedis"
+        },
+        "true"
+      ]
+    },
+    "HasExternalRedis": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "RedisSecretArn"
+            },
+            ""
+          ]
+        }
+      ]
+    },
+    "UseCloudFront": {
+      "Fn::Equals": [
+        {
+          "Ref": "UseCloudFront"
+        },
+        "true"
+      ]
+    },
+    "RdsMultiAZ": {
+      "Fn::Equals": [
+        {
+          "Ref": "RdsMultiAZ"
+        },
+        "true"
+      ]
+    },
+    "HasInitialUsers": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "InitialUsersSecretArn"
+            },
+            ""
+          ]
+        }
+      ]
+    }
+  },
+  "Rules": {
+    "ProductionRedis": {
+      "RuleCondition": {
+        "Fn::Equals": [
+          {
+            "Ref": "DeploymentEnv"
+          },
+          "production"
+        ]
+      },
+      "Assertions": [
+        {
+          "Assert": {
+            "Fn::Or": [
+              {
+                "Fn::Equals": [
+                  {
+                    "Ref": "ProvisionRedis"
+                  },
+                  "true"
+                ]
+              },
+              {
+                "Fn::Not": [
+                  {
+                    "Fn::Equals": [
+                      {
+                        "Ref": "RedisSecretArn"
+                      },
+                      ""
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "AssertDescription": "Production requires a TLS Redis secret."
+        }
+      ]
+    },
+    "EmailSender": {
+      "RuleCondition": {
+        "Fn::Equals": [
+          {
+            "Ref": "EmailEnabled"
+          },
+          "true"
+        ]
+      },
+      "Assertions": [
+        {
+          "Assert": {
+            "Fn::And": [
+              {
+                "Fn::Not": [
+                  {
+                    "Fn::Equals": [
+                      {
+                        "Ref": "SesFromEmail"
+                      },
+                      ""
+                    ]
+                  }
+                ]
+              },
+              {
+                "Fn::Not": [
+                  {
+                    "Fn::Equals": [
+                      {
+                        "Ref": "SesIdentityName"
+                      },
+                      ""
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "AssertDescription": "Email requires a verified SES sender identity."
+        }
+      ]
+    },
+    "CustomDomain": {
+      "RuleCondition": {
+        "Fn::Equals": [
+          {
+            "Ref": "UseCloudFront"
+          },
+          "false"
+        ]
+      },
+      "Assertions": [
+        {
+          "Assert": {
+            "Fn::And": [
+              {
+                "Fn::Not": [
+                  {
+                    "Fn::Equals": [
+                      {
+                        "Ref": "CertificateArn"
+                      },
+                      ""
+                    ]
+                  }
+                ]
+              },
+              {
+                "Fn::Not": [
+                  {
+                    "Fn::Equals": [
+                      {
+                        "Ref": "AppOrigin"
+                      },
+                      ""
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "AssertDescription": "Direct ALB HTTPS requires CertificateArn and AppOrigin."
+        }
+      ]
+    },
+    "PushSecret": {
+      "RuleCondition": {
+        "Fn::Or": [
+          {
+            "Fn::Equals": [
+              {
+                "Ref": "WebPushEnabled"
+              },
+              "true"
+            ]
+          },
+          {
+            "Fn::Equals": [
+              {
+                "Ref": "FcmEnabled"
+              },
+              "true"
+            ]
+          }
+        ]
+      },
+      "Assertions": [
+        {
+          "Assert": {
+            "Fn::Not": [
+              {
+                "Fn::Equals": [
+                  {
+                    "Ref": "NotificationSecretArn"
+                  },
+                  ""
+                ]
+              }
+            ]
+          },
+          "AssertDescription": "Push requires a secret containing VAPID or FCM provider settings."
+        }
+      ]
+    }
+  }
+}
